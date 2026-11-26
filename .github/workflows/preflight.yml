@@ -1,20 +1,30 @@
-name: Verify VPN monitoring credentials
+name: Independent checks before status service is connected
 on:
+  schedule:
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: vpn-monitor-preflight
+  cancel-in-progress: false
 jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      VPN_STATUS_INGEST_URL: ${{ secrets.VPN_STATUS_INGEST_URL }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: ${{ github.event_name == 'workflow_dispatch' || env.VPN_STATUS_INGEST_URL == '' }}
         with:
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        if: ${{ github.event_name == 'workflow_dispatch' || env.VPN_STATUS_INGEST_URL == '' }}
         with:
           python-version: '3.12'
       - name: Install verified Xray
+        if: ${{ github.event_name == 'workflow_dispatch' || env.VPN_STATUS_INGEST_URL == '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -25,8 +35,10 @@ jobs:
           unzip -q "$RUNNER_TEMP/xray.zip" -d "$RUNNER_TEMP/xray"
           echo "$RUNNER_TEMP/xray" >> "$GITHUB_PATH"
           echo "XRAY_LOCATION_ASSET=$RUNNER_TEMP/xray" >> "$GITHUB_ENV"
-      - name: Verify test subscription and VPN tunnel
+      - name: Check public services, test subscription and VPN tunnel
+        if: ${{ github.event_name == 'workflow_dispatch' || env.VPN_STATUS_INGEST_URL == '' }}
         env:
+          VPN_MONITOR_SITE_URL: https://vpn.216-73-157-138.sslip.io
           VPN_MONITOR_SUBSCRIPTION_URL: ${{ secrets.VPN_MONITOR_SUBSCRIPTION_URL }}
           VPN_MONITOR_XRAY_CONFIG: ${{ secrets.VPN_MONITOR_XRAY_CONFIG }}
           VPN_MONITOR_EGRESS_PROBE_URL: ${{ secrets.VPN_MONITOR_EGRESS_PROBE_URL }}
@@ -44,10 +56,13 @@ jobs:
               process = None
               try:
                   process = start_vpn(values, Path(directory))
-                  report = snapshot(configured_checks(values, datetime.now(timezone.utc)), {}, datetime.now(timezone.utc))
-                  results = {name: report['components'][name]['status'] for name in ('subscription', 'vpn_egress')}
+                  report = snapshot(configured_checks(values, datetime.now(timezone.utc)), {},
+                                    datetime.now(timezone.utc), measure_latency=True)
+                  results = {name: report['components'][name]['status'] for name in
+                             ('website', 'android_apk', 'certificate', 'subscription', 'vpn_egress')}
                   for name, status in results.items():
-                      print(f'{name}: {status}')
+                      print(f'{name}: {status} ({report["components"][name]["latency_ms"]} ms)')
+                  print('telegram_bot: unknown (not checked in this run)')
                   if any(status != 'operational' for status in results.values()):
                       raise SystemExit(1)
               finally:
