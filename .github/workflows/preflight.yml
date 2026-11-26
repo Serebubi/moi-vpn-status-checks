@@ -23,6 +23,9 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' || env.VPN_STATUS_INGEST_URL == '' }}
         with:
           python-version: '3.12'
+      - name: Install Telegram client
+        if: ${{ github.event_name == 'workflow_dispatch' || env.VPN_STATUS_INGEST_URL == '' }}
+        run: python -m pip install 'Telethon==1.45.0'
       - name: Install verified Xray
         if: ${{ github.event_name == 'workflow_dispatch' || env.VPN_STATUS_INGEST_URL == '' }}
         shell: bash
@@ -43,26 +46,31 @@ jobs:
           VPN_MONITOR_XRAY_CONFIG: ${{ secrets.VPN_MONITOR_XRAY_CONFIG }}
           VPN_MONITOR_EGRESS_PROBE_URL: ${{ secrets.VPN_MONITOR_EGRESS_PROBE_URL }}
           VPN_MONITOR_EGRESS_IP: ${{ secrets.VPN_MONITOR_EGRESS_IP }}
+          VPN_MONITOR_TELEGRAM_SESSION_BASE64: ${{ secrets.VPN_MONITOR_TELEGRAM_SESSION_BASE64 }}
+          VPN_MONITOR_TELEGRAM_API_ID: ${{ secrets.VPN_MONITOR_TELEGRAM_API_ID }}
+          VPN_MONITOR_TELEGRAM_API_HASH: ${{ secrets.VPN_MONITOR_TELEGRAM_API_HASH }}
+          VPN_MONITOR_TELEGRAM_BOT: ${{ secrets.VPN_MONITOR_TELEGRAM_BOT }}
+          VPN_MONITOR_SUPPORT_EMAIL: ${{ secrets.VPN_MONITOR_SUPPORT_EMAIL }}
         shell: bash
         run: |
           python - <<'PY'
           import os, subprocess, tempfile
           from datetime import datetime, timezone
           from pathlib import Path
-          from external_probe import start_vpn
+          from external_probe import prepare_session, start_vpn
           from monitor_vpn import configured_checks, snapshot
           values = dict(os.environ)
           with tempfile.TemporaryDirectory(prefix='vpn-preflight-') as directory:
               process = None
               try:
+                  prepare_session(values, Path(directory))
                   process = start_vpn(values, Path(directory))
                   report = snapshot(configured_checks(values, datetime.now(timezone.utc)), {},
                                     datetime.now(timezone.utc), measure_latency=True)
                   results = {name: report['components'][name]['status'] for name in
-                             ('website', 'android_apk', 'certificate', 'subscription', 'vpn_egress')}
+                             ('website', 'android_apk', 'certificate', 'subscription', 'vpn_egress', 'telegram_bot')}
                   for name, status in results.items():
                       print(f'{name}: {status} ({report["components"][name]["latency_ms"]} ms)')
-                  print('telegram_bot: unknown (not checked in this run)')
                   if any(status != 'operational' for status in results.values()):
                       raise SystemExit(1)
               finally:
