@@ -144,7 +144,38 @@ async function notifyPending(env) {
   }
 }
 
-const PAGE = `<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Статус «Мой VPN»</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:760px;margin:3rem auto;padding:0 1rem;color:#173a31}h1{font-size:2rem}table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.75rem .4rem;border-bottom:1px solid #dbe7e1}small{color:#536a62}</style><main><h1>Статус «Мой VPN»</h1><p>Проверки выполняются примерно каждые пять минут.</p><p id="message" role="status">Загрузка…</p><table><thead><tr><th>Сервис</th><th>Состояние</th><th>Проверено</th><th>Последний успех</th></tr></thead><tbody id="services"></tbody></table><h2>История инцидентов</h2><div id="incidents"></div></main><script src="/status.js" defer></script></html>`;
+const ICON = atob('iVBORw0KGgoAAAANSUhEUgAAACgAAAAoCAIAAAADnC86AAAE5klEQVR42u2X32tcVRDHZ+acc+/dH9luzG7SpC1Jf6ZgW+qDoBRfBC2iQh9EEKlvFqGv/gAV8cHWZx8KrWDfxH+gKkhBqWgRKQra0thm+yPbNrvZJLv5sXt/nDPjw01jpUlsomAfMo+XO+cz35k5c+cCrNu6rdtDZYiIiKtz+Zc8Ebn3CZFSShERADCzc47Z/Zfge5GZTC6XL+TyhcDPaOMppRAJQRyzCEdhWLl60d2H12tDiojn+d2P9Ba7S7lsXmkDIswujUVEhFkpbYwXdjqO3f25WTU4RfZu3FIqbTTGY2dZ2LkEEUmpu5EtvElEjcadJc/Rq81tb9/mgU1DxhjnnE1ipbWH2jobR2En7MRRFMWRsENEpZRSenammQaxlhqnVGP8waFdxe6SsBMRpTQgzM/NNJuTrVaz3ZkXl/yXXZ1Sc7nC9p2P+n7G2phIaa2bren6nbFmqymc/HWWyoDJgfLQWbBz4kIRXgs4pXZ1FXcO71WkrHOe8aI4qo6NNhp1EAcAaArY9xQMPCPFPZAfBLMBlRISqv/CZ58XjgEQQFZXYxHJZvM7d+0lUtZZz/Ob05PXKpfjOAQAzG7G4SMy9Ips2AEKQEAcoIBwgjkjrUvCMaBK43twMAKI1mbbjj2kyDnrGb9Wu3Xj2hURhwC4+yjse1e6BiQBSBJwBg2gAmFAZYBBKl+sIGllxTi4dTibzSZJ7Hl+rXbremUEQNDvxgOnZeiQxICdCDwftKH2BE78Rq3fYe42IFsbSeMCACwpd1lwWtpSub9U6kvi2Pf8ZnPyxrU/EASyA/jsGe5+DNsh6EACn2rn6fJJe+cstG+7B+5qvVxptTYDmwadtaRUnMSVymURxkwJD37J3fuxHUoQYDSpfnjHjnzGAF0Aj3cV9ndlNxkliMdv1aeSeImmWgG8KDfj5+Ik8v2gcvNKHIWIhAdOc89+nA8hG2DjAp17zTYvlbU5Wu55tdS1I/CBEAgvzbffu5msQF0aLCJEqlTud2y1MTOzzYnaOALA8BEYehHmI/EDavxK3zxnw4kXisVPNpe3ZT0AScQBo1F0qjYVsWgiXhzd8k/XaeHiFopBkHE2MSoYH6+KOMz2w74POXRoNIZ1/PYlG068Xi6dGupFkY7jjKcNc8Pa8dh91ZpDIiJi5tXVuFTuV0ojYhS2W61pBIDdb0hXH7QTMUb//GYyO3qoWPx0sOyEmShj9I/Tsyfq0+dac1PMESKIxNauornSnESdzvj4GCHNzc24JEKTh62HMWHwDY2ft5XPB/zg5JZeQXSInlEf3Kx9NFaThZwRoYiIUoqUQgBmtvcFsbTianX0bzO1/2koDEoUo+/jyAkRfqvc3Zf3o8T6vnn/+vixap0QCFBElKLEWiJChCSOl1NMK25RCKQAALa/DBmCbEDhjK1+3a/V4VLBOecb/d307LFqXSOKgBMBQsec+lvn1jC57rahWACA8LaMnkFQVP/JxVMHe4o9gYkdE8jx6gQACCy8TkTO8cLiJ7DmkXk3ivNvp+cwAAA+mfEtCyka6cTfz7YRgGXxRkBaXRFBQFke/mAbCFJabAcCwk9053WgAenqXBgyEy6AU166X6ZpWN3kWkoy3/vN+rg2VahPKa0vtkMAWJwNzrk0yYvjQh7Gf4A1+ChccBQQfhhFrdu6/T/2JwHFqfzwhaJRAAAAAElFTkSuQmCC');
+const PAGE = `<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Статус «Связь»</title>
+<link rel="icon" href="/brand-icon.png">
+<style>
+:root { color-scheme: dark; font: 16px/1.55 "Segoe UI", sans-serif; color: #fefdfe; background:#0b0c10; }
+body { max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+header { display: flex; align-items: center; gap: .75rem; }
+header img { border-radius: 8px; }
+h1 { font-size: 2rem; line-height: 1.1; margin: 0; }
+p { color: #b4b8c6; }
+.table { overflow-x: auto; }
+.table:focus-visible { outline: 2px solid #8cb6ff; outline-offset: 4px; }
+table { border-collapse: collapse; width: 100%; background:#15171e; }
+td, th { padding: .75rem .55rem; text-align: left; border-bottom: 1px solid #32343d; }
+th { color: #fefdfe; }
+</style>
+<main>
+  <header><img src="/brand-icon.png" width="40" height="40" alt=""><h1>Статус «Связь»</h1></header>
+  <p>Проверки выполняются примерно каждые пять минут.</p>
+  <p id="message" role="status">Загрузка…</p>
+  <div class="table" role="region" aria-label="Состояние сервисов" tabindex="0">
+    <table><thead><tr><th>Сервис</th><th>Состояние</th><th>Проверено</th><th>Последний успех</th></tr></thead><tbody id="services"></tbody></table>
+  </div>
+  <h2>История инцидентов</h2><div id="incidents"></div>
+</main>
+<script src="/status.js" defer></script>
+</html>`;
 const SCRIPT = `const d=x=>x?new Intl.DateTimeFormat('ru-RU',{timeZone:'Europe/Moscow',dateStyle:'short',timeStyle:'short'}).format(new Date(x*1000))+' МСК':'Нет данных';
 const labels={operational:'Работает',incident:'Сбой',unknown:'Нет настройки или данных',stale:'Данные устарели'};
 const t=(tag,value)=>{const n=document.createElement(tag);n.textContent=value;return n};
@@ -155,6 +186,11 @@ export default {
     const url = new URL(request.url), now = Math.floor(Date.now()/1000);
     try {
       if (url.pathname === '/' && request.method === 'GET') return new Response(PAGE,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Content-Security-Policy':"default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",'X-Content-Type-Options':'nosniff'}});
+      if (url.pathname === '/brand-icon.png' && request.method === 'GET') {
+        return new Response(Uint8Array.from(ICON, (byte) => byte.charCodeAt(0)), {
+          headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=3600' },
+        });
+      }
       if (url.pathname === '/status.js' && request.method === 'GET') return new Response(SCRIPT,{headers:{'Content-Type':'application/javascript; charset=utf-8','Cache-Control':'no-store'}});
       if (url.pathname === '/status.json' && request.method === 'GET') return json(await publicStatus(env.DB,now));
       if (url.pathname === '/admin/stats' && request.method === 'GET') {
