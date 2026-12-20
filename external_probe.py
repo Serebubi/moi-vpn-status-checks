@@ -14,9 +14,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 try:
-    from .monitor_vpn import NoRedirect, configured_checks, is_https, snapshot
+    from .monitor_vpn import NoRedirect, configured_checks, is_https, is_public_site_url, snapshot
 except ImportError:
-    from monitor_vpn import NoRedirect, configured_checks, is_https, snapshot
+    from monitor_vpn import NoRedirect, configured_checks, is_https, is_public_site_url, snapshot
 
 
 def prepare_session(env, directory):
@@ -62,11 +62,14 @@ def start_vpn(env, directory):
     return process
 
 
-def run(values, run_id):
+def run(values, run_id, *, publish=True):
     env = dict(values)
     target, token = env.get('VPN_STATUS_INGEST_URL', ''), env.get('VPN_STATUS_INGEST_TOKEN', '')
-    if not is_https(target) or not token or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', run_id):
+    if publish and (not is_https(target) or not token or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', run_id)):
         raise ValueError('Status ingest is not configured')
+    site_url = env.get('VPN_MONITOR_SITE_URL', '').strip()
+    if site_url and not is_public_site_url(site_url):
+        raise ValueError('Monitor site URL must use a public HTTPS domain without sslip.io or raw IP')
     with tempfile.TemporaryDirectory(prefix='vpn-probe-') as temporary:
         directory = Path(temporary)
         process = None
@@ -88,6 +91,8 @@ def run(values, run_id):
             if vpn_error and env.get('VPN_MONITOR_EGRESS_PROBE_URL') and env.get('VPN_MONITOR_EGRESS_IP'):
                 checks['vpn_egress'] = lambda: False
             report = snapshot(checks, {}, now, measure_latency=True)
+            if not publish:
+                return report
             # This allowlist excludes credentials, URLs, proxy addresses and raw responses.
             payload = {'run_id': run_id, 'checked_at': report['checked_at'], 'components': {
                 name: {'status': state['status'], 'latency_ms': state['latency_ms']}
@@ -98,6 +103,7 @@ def run(values, run_id):
             with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=20) as response:
                 if response.status not in (200, 201, 202):
                     raise RuntimeError('Status ingest failed')
+            return report
         finally:
             if process is not None:
                 process.terminate()
@@ -110,9 +116,13 @@ def run(values, run_id):
 
 def main():
     try:
-        run(os.environ, os.environ.get('GITHUB_RUN_ID', '') + '_' + os.environ.get('GITHUB_RUN_ATTEMPT', '1'))
-        print('Измерения отправлены.')
-        return 0
+        publish = sys.argv[1:] != ['--preflight']
+        run_id = os.environ.get('GITHUB_RUN_ID', '') + '_' + os.environ.get('GITHUB_RUN_ATTEMPT', '1')
+        report = run(os.environ, run_id, publish=publish)
+        print('Измерения отправлены.' if publish else 'Измерения без публикации.')
+        for name, state in report['components'].items():
+            print(f"{name}: {state['status']}")
+        return int(any(state['status'] != 'operational' for state in report['components'].values()))
     except (OSError, ValueError, RuntimeError, HTTPError, URLError, subprocess.SubprocessError) as error:
         # Error messages and request URLs may contain private subscription material.
         print('Проверка не завершена:', type(error).__name__, file=sys.stderr)
