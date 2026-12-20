@@ -26,7 +26,7 @@ except ImportError:
 COMPONENTS = {
     "website": "Сайт подключения",
     "certificate": "Сертификат сайта",
-    "android_apk": "Скачивание Android APK",
+    "cabinet": "Личный кабинет",
     "telegram_bot": "Ответ Telegram-бота",
     "subscription": "Загрузка подписки",
     "vpn_egress": "Выход в интернет через VPN",
@@ -52,8 +52,28 @@ def is_https(url):
     return bool(parts.hostname and parts.username is None and not parts.fragment)
 
 
-def website_ok(opener, url):
+def is_temporary_site_host(hostname):
+    if not hostname:
+        return True
+    normalized = hostname.rstrip(".").lower()
+    if normalized == "sslip.io" or normalized.endswith(".sslip.io"):
+        return True
+    try:
+        ipaddress.ip_address(normalized)
+        return True
+    except ValueError:
+        return False
+
+
+def is_public_site_url(url):
     if not is_https(url):
+        return False
+    parts = urlsplit(url)
+    return not is_temporary_site_host(parts.hostname)
+
+
+def website_ok(opener, url):
+    if not is_public_site_url(url):
         return False
     with opener.open(url, timeout=TIMEOUT) as reply:
         if reply.status != 200 or reply.headers.get_content_type() != "text/html":
@@ -62,8 +82,25 @@ def website_ok(opener, url):
         return b'id="main"' in body and b'id="help"' in body
 
 
+def cabinet_ok(opener, url):
+    if not is_public_site_url(url):
+        return False
+    with opener.open(url, timeout=TIMEOUT) as reply:
+        if reply.status != 200 or reply.headers.get_content_type() != "text/html":
+            return False
+        body = reply.read(131_072)
+    # A fallback HTML page in place of the entry bundle also gives a blank screen.
+    entry = re.search(rb'<script\b[^>]*\bsrc="(/assets/[\w.-]+\.js)"', body)
+    if b'id="root"' not in body or not entry:
+        return False
+    asset = urlsplit(url)._replace(path=entry[1].decode("ascii"), query="", fragment="").geturl()
+    with opener.open(asset, timeout=TIMEOUT) as reply:
+        return (reply.status == 200 and reply.headers.get_content_type() in
+                {"text/javascript", "application/javascript"} and bool(reply.read(32).strip()))
+
+
 def certificate_ok(url, now):
-    if not is_https(url):
+    if not is_public_site_url(url):
         return False
     parts = urlsplit(url)
     with socket.create_connection((parts.hostname, parts.port or 443), timeout=TIMEOUT) as raw:
@@ -73,7 +110,7 @@ def certificate_ok(url, now):
 
 
 def apk_ok(opener, url):
-    if not is_https(url):
+    if not is_public_site_url(url):
         return False
     request = Request(url, headers={"Range": "bytes=0-3"})
     with opener.open(request, timeout=TIMEOUT) as reply:
@@ -165,9 +202,18 @@ async def telegram_ok(session, api_id, api_hash, username, expected_text):
             async with client.conversation(bot, timeout=TIMEOUT) as conversation:
                 sent = await conversation.send_message("/help")
                 reply = await conversation.get_response(sent)
-                return reply.sender_id == bot.id and bool(reply.raw_text) and expected_text in reply.raw_text
+                return (
+                    reply is not None
+                    and reply.sender_id == bot.id
+                    and bool(reply.raw_text)
+                    and expected_text in reply.raw_text
+                )
     finally:
-        await client.disconnect()
+        try:
+            async with asyncio.timeout(5):
+                await client.disconnect()
+        except (Exception, asyncio.CancelledError):
+            pass
 
 
 def configured_checks(values, now):
@@ -177,14 +223,19 @@ def configured_checks(values, now):
     if website:
         checks["website"] = lambda: website_ok(opener, website + "/")
         checks["certificate"] = lambda: certificate_ok(website, now)
-        checks["android_apk"] = lambda: apk_ok(opener, website + "/android/vpn-pilot.apk")
+    cabinet = values.get("VPN_MONITOR_CABINET_URL", "").rstrip("/")
+    if cabinet:
+        checks["cabinet"] = lambda: cabinet_ok(opener, cabinet + "/")
     subscription = values.get("VPN_MONITOR_SUBSCRIPTION_URL", "")
     if subscription:
         agent = values.get("VPN_MONITOR_SUBSCRIPTION_USER_AGENT", "MoiVPN-Android/status-probe")
         checks["subscription"] = lambda: subscription_ok(opener, subscription, now.timestamp(), agent)
     telegram = [values.get(f"VPN_MONITOR_TELEGRAM_{key}", "") for key in ("SESSION", "API_ID", "API_HASH", "BOT")]
     if all(telegram):
-        expected_text = values.get("VPN_MONITOR_SUPPORT_EMAIL", "")
+        expected_text = (
+            values.get("VPN_MONITOR_TELEGRAM_EXPECTED_TEXT", "").strip()
+            or values.get("VPN_MONITOR_SUPPORT_EMAIL", "").strip()
+        )
         checks["telegram_bot"] = lambda: asyncio.run(telegram_ok(*telegram, expected_text))
     egress = [values.get(f"VPN_MONITOR_{key}", "") for key in ("VPN_PROXY", "EGRESS_PROBE_URL", "EGRESS_IP")]
     if all(egress):
@@ -215,7 +266,7 @@ def snapshot(checks, previous, now, *, measure_latency=False):
         if check is not None:
             try:
                 status = "operational" if check() else "incident"
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 # Request and Telegram errors can contain credentials, URL paths, or raw payloads.
                 status = "incident"
         components[name] = {

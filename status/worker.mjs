@@ -1,5 +1,5 @@
 const COMPONENTS = Object.freeze({
-  website:'Сайт подключения', certificate:'Сертификат сайта', android_apk:'Скачивание Android APK',
+  website:'Сайт подключения', certificate:'Сертификат сайта', cabinet:'Личный кабинет',
   telegram_bot:'Ответ Telegram-бота', subscription:'Загрузка подписки',
   vpn_egress:'Выход в интернет через VPN', monitor:'Внешний мониторинг'
 });
