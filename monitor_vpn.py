@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -164,7 +165,18 @@ def contains_profile(text):
     return False
 
 
-def subscription_ok(opener, url, now, user_agent="MoiVPN-Android/status-probe"):
+def subscription_url(values):
+    """Keep the private path from the secret, but follow the current subscription host."""
+    url = values.get("VPN_MONITOR_SUBSCRIPTION_URL", "").strip()
+    host = values.get("VPN_MONITOR_SUBSCRIPTION_HOST", "").strip()
+    if url and host:
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            raise CheckFailed("bad_subscription_host")
+        url = urlsplit(url)._replace(netloc=host).geturl()
+    return url
+
+
+def fetch_subscription(opener, url, now, user_agent):
     if not is_https(url):
         raise CheckFailed("bad_url")
     request = Request(url, headers={"User-Agent": user_agent, "Cache-Control": "no-cache"})
@@ -179,17 +191,20 @@ def subscription_ok(opener, url, now, user_agent="MoiVPN-Android/status-probe"):
         body = reply.read(PROFILE_LIMIT + 1)
     if len(body) > PROFILE_LIMIT:
         raise CheckFailed("profile_too_large")
-    if not contains_profile(body.decode("utf-8-sig").strip()):
+    return body.decode("utf-8-sig").strip()
+
+
+def subscription_ok(opener, url, now, user_agent="MoiVPN-Android/status-probe"):
+    if not contains_profile(fetch_subscription(opener, url, now, user_agent)):
         raise CheckFailed("no_vpn_profile_in_reply")
     return True
 
 
-def egress_ok(proxy, url, expected_ip):
+def egress_ip(proxy, url):
     parts = urlsplit(proxy)
     if (parts.scheme != "socks5h" or parts.hostname not in {"127.0.0.1", "::1"} or not parts.port
             or parts.username is not None or parts.path or parts.query or parts.fragment or not is_https(url)):
         raise CheckFailed("bad_probe_settings")
-    expected = ipaddress.ip_address(expected_ip)
     # An explicit no-proxy argument defeats NO_PROXY. Disable .curlrc before loading any options.
     environment = {key: value for key, value in os.environ.items() if not key.startswith("VPN_MONITOR_")}
     result = subprocess.run([
@@ -201,8 +216,28 @@ def egress_ok(proxy, url, expected_ip):
     if len(result.stdout) > 1024:
         raise CheckFailed("probe_reply_too_large")
     payload = json.loads(result.stdout)
-    if not isinstance(payload, dict) or ipaddress.ip_address(payload.get("ip", "")) != expected:
-        raise CheckFailed("unexpected_egress_ip")
+    if not isinstance(payload, dict):
+        raise CheckFailed("bad_probe_reply")
+    return ipaddress.ip_address(payload.get("ip", ""))
+
+
+def egress_ok(proxies, url, expected_ips):
+    """Every comma-separated proxy must leave through one of the comma-separated addresses."""
+    expected = {ipaddress.ip_address(item.strip()) for item in expected_ips.split(",") if item.strip()}
+    addresses = [item.strip() for item in proxies.split(",") if item.strip()]
+    if not expected or not addresses:
+        raise CheckFailed("bad_probe_settings")
+
+    def probe(proxy):
+        try:
+            return None if egress_ip(proxy, url) in expected else "unexpected_egress_ip"
+        except Exception as error:
+            return failure_reason(error)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        failures = [reason for reason in pool.map(probe, addresses) if reason]
+    if failures:
+        raise CheckFailed(f"{len(failures)}_of_{len(addresses)}_routes_failed: " + ", ".join(sorted(set(failures))))
     return True
 
 
@@ -249,10 +284,9 @@ def configured_checks(values, now):
     cabinet = values.get("VPN_MONITOR_CABINET_URL", "").rstrip("/")
     if cabinet:
         checks["cabinet"] = lambda: cabinet_ok(opener, cabinet + "/")
-    subscription = values.get("VPN_MONITOR_SUBSCRIPTION_URL", "")
-    if subscription:
+    if values.get("VPN_MONITOR_SUBSCRIPTION_URL", ""):
         agent = values.get("VPN_MONITOR_SUBSCRIPTION_USER_AGENT", "MoiVPN-Android/status-probe")
-        checks["subscription"] = lambda: subscription_ok(opener, subscription, now.timestamp(), agent)
+        checks["subscription"] = lambda: subscription_ok(opener, subscription_url(values), now.timestamp(), agent)
     telegram = [values.get(f"VPN_MONITOR_TELEGRAM_{key}", "") for key in ("SESSION", "API_ID", "API_HASH", "BOT")]
     if all(telegram):
         expected_text = (

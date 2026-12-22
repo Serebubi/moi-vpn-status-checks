@@ -1,9 +1,10 @@
+import json
 import unittest
 from urllib.error import HTTPError
 from unittest.mock import patch, MagicMock
 
 import external_probe
-from monitor_vpn import CheckFailed, configured_checks, snapshot
+from monitor_vpn import CheckFailed, configured_checks, egress_ok, snapshot, subscription_url
 from datetime import datetime, timezone
 
 
@@ -45,3 +46,36 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(reasons, {'website': 'http_404', 'cabinet': 'ValueError',
                                    'subscription': 'subscription_expired'})
         self.assertNotIn('private-token', str(reasons) + str(report))
+
+    def test_subscription_host_override_keeps_private_path(self):
+        values = {'VPN_MONITOR_SUBSCRIPTION_URL': 'https://old.example/token',
+                  'VPN_MONITOR_SUBSCRIPTION_HOST': 'new.example'}
+        self.assertEqual(subscription_url(values), 'https://new.example/token')
+        self.assertEqual(subscription_url(values | {'VPN_MONITOR_SUBSCRIPTION_HOST': ''}), 'https://old.example/token')
+        with self.assertRaises(CheckFailed):
+            subscription_url(values | {'VPN_MONITOR_SUBSCRIPTION_HOST': 'evil.example/x?'})
+
+    def test_every_subscription_route_gets_its_own_port(self):
+        def vless(address):
+            return {'tag': 'proxy', 'protocol': 'vless', 'settings': {'vnext': [{'address': address, 'port': 443}]}}
+        direct = {'tag': 'direct', 'protocol': 'freedom'}
+        text = json.dumps([{'outbounds': [vless('192.0.2.1'), direct]},
+                           {'outbounds': [vless('192.0.2.2'), vless('192.0.2.1')]}])
+        config, servers = external_probe.routes_from_subscription(text)
+        self.assertEqual(servers, ['192.0.2.1', '192.0.2.2'])
+        self.assertEqual([item['port'] for item in config['inbounds']], [1080, 1081])
+        self.assertNotIn('freedom', [item['protocol'] for item in config['outbounds']])
+        with self.assertRaises(CheckFailed):
+            external_probe.routes_from_subscription(json.dumps({'outbounds': [direct]}))
+
+    def test_one_broken_route_is_an_incident(self):
+        proxies = 'socks5h://127.0.0.1:1080,socks5h://127.0.0.1:1081'
+        replies = {'1080': '192.0.2.1', '1081': '198.51.100.9'}
+
+        def curl(command, **_):
+            port = command[command.index('--proxy') + 1].rsplit(':', 1)[1]
+            return MagicMock(returncode=0, stdout=json.dumps({'ip': replies[port]}).encode())
+        with patch('monitor_vpn.subprocess.run', side_effect=curl):
+            with self.assertRaisesRegex(CheckFailed, '^1_of_2_routes_failed: unexpected_egress_ip$'):
+                egress_ok(proxies, 'https://ip.example/', '192.0.2.1')
+            self.assertTrue(egress_ok(proxies, 'https://ip.example/', '192.0.2.1,198.51.100.9'))
