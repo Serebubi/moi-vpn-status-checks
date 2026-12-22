@@ -1,8 +1,9 @@
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch, MagicMock
 
 import external_probe
-from monitor_vpn import configured_checks
+from monitor_vpn import CheckFailed, configured_checks, snapshot
 from datetime import datetime, timezone
 
 
@@ -31,3 +32,16 @@ class ChecksTest(unittest.TestCase):
             self.assertEqual(external_probe.main(), 0)
             report['components']['cabinet']['status'] = 'incident'
             self.assertEqual(external_probe.main(), 1)
+
+    def test_failure_reasons_never_expose_error_text(self):
+        secret = 'https://sub.example/private-token'
+        reasons = {}
+        checks = {
+            'website': MagicMock(side_effect=HTTPError(secret, 404, secret, {}, None)),
+            'cabinet': MagicMock(side_effect=ValueError(secret)),
+            'subscription': MagicMock(side_effect=CheckFailed('subscription_expired')),
+        }
+        report = snapshot(checks, {}, datetime.now(timezone.utc), reasons=reasons)
+        self.assertEqual(reasons, {'website': 'http_404', 'cabinet': 'ValueError',
+                                   'subscription': 'subscription_expired'})
+        self.assertNotIn('private-token', str(reasons) + str(report))

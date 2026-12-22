@@ -14,9 +14,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 try:
-    from .monitor_vpn import NoRedirect, configured_checks, is_https, is_public_site_url, snapshot
+    from .monitor_vpn import CheckFailed, NoRedirect, configured_checks, is_https, is_public_site_url, snapshot
 except ImportError:
-    from monitor_vpn import NoRedirect, configured_checks, is_https, is_public_site_url, snapshot
+    from monitor_vpn import CheckFailed, NoRedirect, configured_checks, is_https, is_public_site_url, snapshot
 
 
 def prepare_session(env, directory):
@@ -56,13 +56,19 @@ def start_vpn(env, directory):
     while time.monotonic() < deadline and process.poll() is None:
         try:
             with socket.create_connection(('127.0.0.1', 1080), timeout=0.25):
-                break
+                return process
         except OSError:
             time.sleep(0.25)
     return process
 
 
-def run(values, run_id, *, publish=True):
+def failing(code):
+    def check():
+        raise CheckFailed(code)
+    return check
+
+
+def run(values, run_id, *, publish=True, reasons=None):
     env = dict(values)
     target, token = env.get('VPN_STATUS_INGEST_URL', ''), env.get('VPN_STATUS_INGEST_TOKEN', '')
     if publish and (not is_https(target) or not token or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', run_id)):
@@ -87,10 +93,10 @@ def run(values, run_id, *, publish=True):
             now = datetime.now(timezone.utc)
             checks = configured_checks(env, now)
             if telegram_error:
-                checks['telegram_bot'] = lambda: False
+                checks['telegram_bot'] = failing('bad_session_secret')
             if vpn_error and env.get('VPN_MONITOR_EGRESS_PROBE_URL') and env.get('VPN_MONITOR_EGRESS_IP'):
-                checks['vpn_egress'] = lambda: False
-            report = snapshot(checks, {}, now, measure_latency=True)
+                checks['vpn_egress'] = failing('bad_vpn_config_secret')
+            report = snapshot(checks, {}, now, measure_latency=True, reasons=reasons)
             if not publish:
                 return report
             # This allowlist excludes credentials, URLs, proxy addresses and raw responses.
@@ -118,10 +124,11 @@ def main():
     try:
         publish = sys.argv[1:] != ['--preflight']
         run_id = os.environ.get('GITHUB_RUN_ID', '') + '_' + os.environ.get('GITHUB_RUN_ATTEMPT', '1')
-        report = run(os.environ, run_id, publish=publish)
+        reasons = {}
+        report = run(os.environ, run_id, publish=publish, reasons=reasons)
         print('Измерения отправлены.' if publish else 'Измерения без публикации.')
         for name, state in report['components'].items():
-            print(f"{name}: {state['status']}")
+            print(f"{name}: {state['status']}" + (f" ({reasons[name]})" if name in reasons else ''))
         return int(any(state['status'] != 'operational' for state in report['components'].values()))
     except (OSError, ValueError, RuntimeError, HTTPError, URLError, subprocess.SubprocessError) as error:
         # Error messages and request URLs may contain private subscription material.
