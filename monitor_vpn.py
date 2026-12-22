@@ -12,8 +12,10 @@ import ssl
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -38,6 +40,21 @@ PROTOCOLS = {"vless", "vmess", "shadowsocks", "trojan", "hysteria"}
 EMAIL = re.compile(r"[A-Za-z0-9._+%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 SHARE_LINK = re.compile(r"^(vless|vmess|ss|trojan|hysteria2?|hy2)://\S+", re.IGNORECASE | re.MULTILINE)
 MOSCOW = timezone(timedelta(hours=3))
+
+
+class CheckFailed(Exception):
+    """A failed check with a fixed reason code that is safe to print in public logs."""
+
+
+def failure_reason(error):
+    # Never include str(error): it can contain credentials, URL paths, or raw payloads.
+    if isinstance(error, CheckFailed):
+        return str(error)
+    if isinstance(error, HTTPError):
+        return f"http_{error.code}"
+    if isinstance(error, URLError) and isinstance(error.reason, BaseException):
+        return type(error.reason).__name__
+    return type(error).__name__
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -148,45 +165,87 @@ def contains_profile(text):
     return False
 
 
-def subscription_ok(opener, url, now, user_agent="MoiVPN-Android/status-probe"):
+def subscription_url(values):
+    """Keep the private path from the secret, but follow the current subscription host."""
+    url = values.get("VPN_MONITOR_SUBSCRIPTION_URL", "").strip()
+    host = values.get("VPN_MONITOR_SUBSCRIPTION_HOST", "").strip()
+    if url and host:
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            raise CheckFailed("bad_subscription_host")
+        url = urlsplit(url)._replace(netloc=host).geturl()
+    return url
+
+
+def fetch_subscription(opener, url, now, user_agent):
     if not is_https(url):
-        return False
+        raise CheckFailed("bad_url")
     request = Request(url, headers={"User-Agent": user_agent, "Cache-Control": "no-cache"})
     with opener.open(request, timeout=TIMEOUT) as reply:
         if reply.status != 200:
-            return False
+            raise CheckFailed(f"http_{reply.status}")
         access = reply.headers.get("subscription-userinfo", "")
         for field in access.split(";"):
             name, _, value = field.strip().partition("=")
             if name.lower() == "expire" and value.strip().isdigit() and 0 < int(value) <= now:
-                return False
+                raise CheckFailed("subscription_expired")
         body = reply.read(PROFILE_LIMIT + 1)
-    return len(body) <= PROFILE_LIMIT and contains_profile(body.decode("utf-8-sig").strip())
+    if len(body) > PROFILE_LIMIT:
+        raise CheckFailed("profile_too_large")
+    return body.decode("utf-8-sig").strip()
 
 
-def egress_ok(proxy, url, expected_ip):
+def subscription_ok(opener, url, now, user_agent="MoiVPN-Android/status-probe"):
+    if not contains_profile(fetch_subscription(opener, url, now, user_agent)):
+        raise CheckFailed("no_vpn_profile_in_reply")
+    return True
+
+
+def egress_ip(proxy, url):
     parts = urlsplit(proxy)
     if (parts.scheme != "socks5h" or parts.hostname not in {"127.0.0.1", "::1"} or not parts.port
             or parts.username is not None or parts.path or parts.query or parts.fragment or not is_https(url)):
-        return False
-    expected = ipaddress.ip_address(expected_ip)
+        raise CheckFailed("bad_probe_settings")
     # An explicit no-proxy argument defeats NO_PROXY. Disable .curlrc before loading any options.
     environment = {key: value for key, value in os.environ.items() if not key.startswith("VPN_MONITOR_")}
     result = subprocess.run([
         "curl", "--disable", "--proxy", proxy, "--noproxy", "", "--proto", "=https",
         "--fail", "--silent", "--max-time", str(TIMEOUT), "--max-filesize", "1024", "--", url,
     ], capture_output=True, timeout=TIMEOUT + 2, check=False, env=environment)
-    if result.returncode or len(result.stdout) > 1024:
-        return False
+    if result.returncode:
+        raise CheckFailed(f"curl_exit_{result.returncode}")
+    if len(result.stdout) > 1024:
+        raise CheckFailed("probe_reply_too_large")
     payload = json.loads(result.stdout)
-    return isinstance(payload, dict) and ipaddress.ip_address(payload.get("ip", "")) == expected
+    if not isinstance(payload, dict):
+        raise CheckFailed("bad_probe_reply")
+    return ipaddress.ip_address(payload.get("ip", ""))
+
+
+def egress_ok(proxies, url, expected_ips):
+    """Every comma-separated proxy must leave through one of the comma-separated addresses."""
+    expected = {ipaddress.ip_address(item.strip()) for item in expected_ips.split(",") if item.strip()}
+    addresses = [item.strip() for item in proxies.split(",") if item.strip()]
+    if not expected or not addresses:
+        raise CheckFailed("bad_probe_settings")
+
+    def probe(proxy):
+        try:
+            return None if egress_ip(proxy, url) in expected else "unexpected_egress_ip"
+        except Exception as error:
+            return failure_reason(error)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        failures = [reason for reason in pool.map(probe, addresses) if reason]
+    if failures:
+        raise CheckFailed(f"{len(failures)}_of_{len(addresses)}_routes_failed: " + ", ".join(sorted(set(failures))))
+    return True
 
 
 async def telegram_ok(session, api_id, api_hash, username, expected_text):
     from telethon import TelegramClient
 
     if not re.fullmatch(r"[A-Za-z0-9_]{5,32}", username) or not Path(session).is_file():
-        return False
+        raise CheckFailed("bad_bot_settings")
     logger = logging.getLogger("vpn_monitor.telegram")
     logger.setLevel(logging.CRITICAL + 1)
     client = TelegramClient(session, int(api_id), api_hash, connection_retries=0, request_retries=0,
@@ -195,19 +254,18 @@ async def telegram_ok(session, api_id, api_hash, username, expected_text):
         async with asyncio.timeout(20):
             await client.connect()
             if not await client.is_user_authorized():
-                return False
+                raise CheckFailed("telegram_session_not_authorized")
             bot = await client.get_entity(username)
             if not getattr(bot, "bot", False):
-                return False
+                raise CheckFailed("not_a_bot")
             async with client.conversation(bot, timeout=TIMEOUT) as conversation:
                 sent = await conversation.send_message("/help")
                 reply = await conversation.get_response(sent)
-                return (
-                    reply is not None
-                    and reply.sender_id == bot.id
-                    and bool(reply.raw_text)
-                    and expected_text in reply.raw_text
-                )
+                if reply is None or reply.sender_id != bot.id or not reply.raw_text:
+                    raise CheckFailed("empty_bot_reply")
+                if expected_text not in reply.raw_text:
+                    raise CheckFailed("expected_text_missing")
+                return True
     finally:
         try:
             async with asyncio.timeout(5):
@@ -226,10 +284,9 @@ def configured_checks(values, now):
     cabinet = values.get("VPN_MONITOR_CABINET_URL", "").rstrip("/")
     if cabinet:
         checks["cabinet"] = lambda: cabinet_ok(opener, cabinet + "/")
-    subscription = values.get("VPN_MONITOR_SUBSCRIPTION_URL", "")
-    if subscription:
+    if values.get("VPN_MONITOR_SUBSCRIPTION_URL", ""):
         agent = values.get("VPN_MONITOR_SUBSCRIPTION_USER_AGENT", "MoiVPN-Android/status-probe")
-        checks["subscription"] = lambda: subscription_ok(opener, subscription, now.timestamp(), agent)
+        checks["subscription"] = lambda: subscription_ok(opener, subscription_url(values), now.timestamp(), agent)
     telegram = [values.get(f"VPN_MONITOR_TELEGRAM_{key}", "") for key in ("SESSION", "API_ID", "API_HASH", "BOT")]
     if all(telegram):
         expected_text = (
@@ -256,7 +313,7 @@ def previous_success(previous, name, now):
         return None
 
 
-def snapshot(checks, previous, now, *, measure_latency=False):
+def snapshot(checks, previous, now, *, measure_latency=False, reasons=None):
     stamped = utc_stamp(now)
     components = {}
     for name in COMPONENTS:
@@ -266,9 +323,10 @@ def snapshot(checks, previous, now, *, measure_latency=False):
         if check is not None:
             try:
                 status = "operational" if check() else "incident"
-            except (Exception, asyncio.CancelledError):
-                # Request and Telegram errors can contain credentials, URL paths, or raw payloads.
+            except (Exception, asyncio.CancelledError) as error:
                 status = "incident"
+                if reasons is not None:
+                    reasons[name] = failure_reason(error)
         components[name] = {
             "status": status,
             "checked_at": stamped if check is not None else None,
